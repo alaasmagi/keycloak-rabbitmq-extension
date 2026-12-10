@@ -34,8 +34,8 @@ RABBITMQ_PORT=<your-rabbitmq-port>              # Default: 5672
 RABBITMQ_USERNAME=<your-rabbitmq-username>      # Default: guest
 RABBITMQ_PASSWORD=<your-rabbitmq-password>      # Default: guest
 RABBITMQ_VHOST=<your-rabbitmq-vhost>            # Default: /
-RABBITMQ_IDENTITY_EXCHANGE=<identity-exchange>  # Default: identity.events
-RABBITMQ_EMAIL_EXCHANGE=<email-exchange>        # Default: email.commands
+RABBITMQ_IDENTITY_EXCHANGE=<identity-exchange>  # Default: identity-hub.events
+RABBITMQ_EMAIL_EXCHANGE=<email-exchange>        # Default: notification-hub.commands
 RABBITMQ_PUBLISH_CONFIRM_TIMEOUT_MS=<millis>    # Default: 5000
 
 EMAIL_OTP_VALIDITY_SECONDS=<otp-validity-time>  # Default: 300
@@ -48,7 +48,7 @@ GLITCHTIP_SAMPLE_RATE=<0.0-to-1.0>              # Optional, default: 1.0
 
 These variables keep RabbitMQ access information outside the source code and make it possible to use different RabbitMQ hosts, virtual hosts and exchanges in different environments.
 
-Messages go to one of two topic exchanges chosen by the publishing call site, not derived from the message: user facts (the event listener) go to the identity exchange (`RABBITMQ_IDENTITY_EXCHANGE`, default `identity.events`), while email commands (password reset, verify email, OTP) go to the email exchange (`RABBITMQ_EMAIL_EXCHANGE`, default `email.commands`). Every message is published with a routing key of `{source}.{tenant}.{action}` (e.g. `identity-hub.my-realm.user-2fa-otp`).
+Messages go to one of two topic exchanges chosen by the publishing call site, not derived from the message: user facts (the event listener) go to the identity exchange (`RABBITMQ_IDENTITY_EXCHANGE`, default `identity-hub.events`), while email commands (password reset, verify email, OTP) go to the email exchange (`RABBITMQ_EMAIL_EXCHANGE`, default `notification-hub.commands`). Every message is published with a routing key of `{source}.{tenant}.{action}` (e.g. `identity-hub.my-realm.email-user-2fa-otp`). The routing key is rejected (and nothing is published) if any segment is empty or contains a dot, since a dot would shift the segments and break consumer bindings.
 
 `RABBITMQ_PUBLISH_CONFIRM_TIMEOUT_MS` bounds how long a publish waits for the broker to confirm the message (see the RabbitMQ design section). The extension does **not** declare exchanges - the topology is created and owned outside this extension.
 
@@ -108,8 +108,8 @@ services:
       RABBITMQ_USERNAME: <your-rabbitmq-username>
       RABBITMQ_PASSWORD: <your-rabbitmq-password>
       RABBITMQ_VHOST: "/"
-      RABBITMQ_IDENTITY_EXCHANGE: identity.events
-      RABBITMQ_EMAIL_EXCHANGE: email.commands
+      RABBITMQ_IDENTITY_EXCHANGE: identity-hub.events
+      RABBITMQ_EMAIL_EXCHANGE: notification-hub.commands
       RABBITMQ_PUBLISH_CONFIRM_TIMEOUT_MS: "5000"
       EMAIL_OTP_VALIDITY_SECONDS: "300"
 
@@ -177,7 +177,8 @@ All activation steps are realm-specific, so they should be repeated in every rea
 * Publishes email verification links through RabbitMQ
 * Provides email-based OTP authentication
 * Waits for RabbitMQ publisher confirms before reporting a publish as successful
-* Uses ISO-8601 UTC millisecond-precision timestamps in event messages
+* Uses ISO-8601 UTC timestamps with exactly three fractional digits (`yyyy-MM-ddTHH:mm:ss.fffZ`)
+* Always fills `locale` and `timeZone`, validating the user's values and falling back to defaults
 * Carries the human-readable realm name in the `tenant` field instead of internal realm UUIDs where possible
 
 ## Design choices
@@ -272,9 +273,11 @@ All event-listener messages are published to the identity exchange (`RABBITMQ_ID
 |---|---|
 | `user-created` | User self-registered or was created by an admin |
 | `user-deleted` | User deleted their own account or was deleted by an admin |
-| `user-updated` | User data was updated by an admin |
+| `user-updated` | User data was updated by an admin or by the user themselves |
 | `user-enabled` | User enabled flag changed to `true` |
 | `user-disabled` | User enabled flag changed to `false` |
+
+Self-service profile changes (`UPDATE_PROFILE`, `UPDATE_EMAIL`) also publish `user-updated`.
 
 Role-mapping and client changes are intentionally **not** published: roles already reach the apps in the access token, so a mirrored role table would be a second source of truth that disagrees with it.
 
@@ -297,7 +300,8 @@ Event-listener messages use the shared envelope: an `id`, a `source` (always `id
     "email": "user@example.com",
     "username": "testUser",
     "fullName": "Test User",
-    "locale": "et"
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn"
   }
 }
 ```
@@ -319,18 +323,19 @@ User `content` fields:
 | `userId` | string | Always | Keycloak user id. |
 | `email` | string | User still resolvable | Destination email address. Omitted for `user-deleted`. |
 | `username` | string | User still resolvable | Keycloak username. Omitted for `user-deleted`. |
-| `fullName` | string | User has a first and/or last name | First and last name joined with a space. |
-| `locale` | string | User has non-blank `locale` attribute | Optional locale hint. |
+| `fullName` | string | User still resolvable | First and last name joined with a space; falls back to the username, then the email. |
+| `locale` | string | Always, except `user-deleted` | BCP 47 with region, see [Locale and time zone](#locale-and-time-zone). |
+| `timeZone` | string | Always, except `user-deleted` | IANA identifier, see [Locale and time zone](#locale-and-time-zone). |
 
 Event-listener structures by `action`:
 
 | `action` | Structure notes |
 |---|---|
-| `user-created` | `content` = `{ userId, email, username, fullName, locale }`. |
+| `user-created` | `content` = `{ userId, email, username, fullName, locale, timeZone }`. |
 | `user-deleted` | `content` = `{ userId }` only; the user no longer exists. |
-| `user-updated` | `content` = `{ userId, email, username, fullName, locale }`. |
-| `user-enabled` | `content` = `{ userId, email, username, fullName, locale }`. |
-| `user-disabled` | `content` = `{ userId, email, username, fullName, locale }`. |
+| `user-updated` | `content` = `{ userId, email, username, fullName, locale, timeZone }`. |
+| `user-enabled` | `content` = `{ userId, email, username, fullName, locale, timeZone }`. |
+| `user-disabled` | `content` = `{ userId, email, username, fullName, locale, timeZone }`. |
 
 Example `user-disabled` message:
 
@@ -347,36 +352,38 @@ Example `user-disabled` message:
     "email": "user@example.com",
     "username": "testUser",
     "fullName": "Test User",
-    "locale": "et"
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn"
   }
 }
 ```
 
 ### Email message contract
 
-Password reset, verify-email and email OTP messages use the same shared envelope. They are published to the email exchange (`RABBITMQ_EMAIL_EXCHANGE`) with routing key `{source}.{tenant}.{action}` (e.g. `identity-hub.my-realm.user-password-reset`); the specific email is identified by the `action` field:
+Password reset, verify-email and email OTP messages use the same shared envelope. They are published to the email exchange (`RABBITMQ_EMAIL_EXCHANGE`) with routing key `{source}.{tenant}.{action}` (e.g. `identity-hub.my-realm.email-user-password-reset`); the specific email is identified by the `action` field:
 
 ```json
 {
   "id": "3f1c2d4e-...",
   "source": "identity-hub",
   "tenant": "my-realm",
-  "action": "user-password-reset",
+  "action": "email-user-password-reset",
   "timestamp": "2026-07-08T12:44:37.408Z",
   "contentVersion": "1.0",
   "content": {
     "userId": "13af8b9e-...",
     "email": "user@example.com",
     "fullName": "Test User",
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn",
     "actionLink": "https://identity.example.com/realms/my-realm/login-actions/action-token?key=...",
-    "expiresAt": "2026-07-02T21:45:00Z",
-    "validForMinutes": 60,
-    "locale": "et"
+    "expiresAt": "2026-07-02T21:45:00.000Z",
+    "validForMinutes": 60
   }
 }
 ```
 
-The envelope fields (`id`, `source`, `tenant`, `action`, `timestamp`, `contentVersion`) are identical to the event-listener envelope described above. The `action` is one of `user-password-reset`, `user-verify` or `user-2fa-otp`. Email commands are additionally published with an AMQP `expiration` equal to the milliseconds remaining until `expiresAt`.
+The envelope fields (`id`, `source`, `tenant`, `action`, `timestamp`, `contentVersion`) are identical to the event-listener envelope described above. The `action` is one of `email-user-password-reset`, `email-user-verify` or `email-user-2fa-otp`. Email commands are additionally published with an AMQP `expiration` equal to the milliseconds remaining until `expiresAt`.
 
 Shared `content` fields:
 
@@ -384,18 +391,28 @@ Shared `content` fields:
 |---|---|---|---|
 | `userId` | string | Always | Keycloak user id. |
 | `email` | string | Always | Destination email address. |
-| `fullName` | string | User has a first and/or last name | First and last name joined with a space. |
-| `expiresAt` | string | Always | ISO-8601 UTC expiration timestamp. |
+| `fullName` | string | Always | First and last name joined with a space; falls back to the username, then the email. |
+| `locale` | string | Always | BCP 47 with region, see [Locale and time zone](#locale-and-time-zone). |
+| `timeZone` | string | Always | IANA identifier, see [Locale and time zone](#locale-and-time-zone). |
+| `expiresAt` | string | Always | UTC expiration timestamp, `yyyy-MM-ddTHH:mm:ss.fffZ`. |
 | `validForMinutes` | number | Always | Validity seconds divided by 60 using integer division. |
-| `locale` | string | User has non-blank `locale` attribute | Optional locale hint for the external email service. |
 
 Action-specific `content` fields:
 
 | Action | Field | Type | Description |
 |---|---|---|---|
-| `user-password-reset` | `actionLink` | string | Keycloak action-token URL for password reset. |
-| `user-verify` | `actionLink` | string | Keycloak action-token URL for email verification. |
-| `user-2fa-otp` | `otpCode` | string | Six-digit email OTP code, including leading zeros when generated. |
+| `email-user-password-reset` | `actionLink` | string | Keycloak action-token URL for password reset. |
+| `email-user-verify` | `actionLink` | string | Keycloak action-token URL for email verification. |
+| `email-user-2fa-otp` | `otpCode` | string | Six-digit email OTP code, including leading zeros when generated. |
+
+#### Locale and time zone
+
+`locale` and `timeZone` are always filled for every identity event (except `user-deleted`) and command, so the consumer's `BaseNotificationContent.Validate()` never fails on them. Invalid values are replaced with the fallback, never published.
+
+| Field | Source | If missing or invalid |
+|---|---|---|
+| `timeZone` | User attribute `timeZone` (must be an IANA id, e.g. `Europe/Tallinn`) | `Europe/Tallinn` |
+| `locale` | Built-in user attribute `locale` (must be BCP 47 with region, e.g. `et-EE`) | The realm's default locale if it has a region, otherwise `et-EE` |
 
 ### Password Reset Authenticator
 
@@ -412,17 +429,18 @@ Example message:
   "id": "3f1c2d4e-...",
   "source": "identity-hub",
   "tenant": "my-realm",
-  "action": "user-password-reset",
+  "action": "email-user-password-reset",
   "timestamp": "2026-07-08T12:44:37.408Z",
   "contentVersion": "1.0",
   "content": {
     "userId": "13af8b9e-...",
     "email": "user@example.com",
     "fullName": "Test User",
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn",
     "actionLink": "https://identity.example.com/realms/my-realm/login-actions/action-token?key=...",
-    "expiresAt": "2026-07-02T21:45:00Z",
-    "validForMinutes": 60,
-    "locale": "et"
+    "expiresAt": "2026-07-02T21:45:00.000Z",
+    "validForMinutes": 60
   }
 }
 ```
@@ -448,17 +466,18 @@ Example message:
   "id": "3f1c2d4e-...",
   "source": "identity-hub",
   "tenant": "my-realm",
-  "action": "user-verify",
+  "action": "email-user-verify",
   "timestamp": "2026-07-08T12:44:37.408Z",
   "contentVersion": "1.0",
   "content": {
     "userId": "13af8b9e-...",
     "email": "user@example.com",
     "fullName": "Test User",
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn",
     "actionLink": "https://identity.example.com/realms/my-realm/login-actions/action-token?key=...",
-    "expiresAt": "2026-07-02T21:45:00Z",
-    "validForMinutes": 60,
-    "locale": "et"
+    "expiresAt": "2026-07-02T21:45:00.000Z",
+    "validForMinutes": 60
   }
 }
 ```
@@ -491,17 +510,18 @@ Example message:
   "id": "3f1c2d4e-...",
   "source": "identity-hub",
   "tenant": "my-realm",
-  "action": "user-2fa-otp",
+  "action": "email-user-2fa-otp",
   "timestamp": "2026-07-08T12:44:37.408Z",
   "contentVersion": "1.0",
   "content": {
     "userId": "13af8b9e-...",
     "email": "user@example.com",
     "fullName": "Test User",
+    "locale": "et-EE",
+    "timeZone": "Europe/Tallinn",
     "otpCode": "482913",
-    "expiresAt": "2026-07-02T20:50:00Z",
-    "validForMinutes": 5,
-    "locale": "et"
+    "expiresAt": "2026-07-02T20:50:00.000Z",
+    "validForMinutes": 5
   }
 }
 ```
@@ -523,15 +543,16 @@ public static Map<String, Object> build(String action, String realmName) {
     message.put("source", DefaultEventTypes.SOURCE_IDENTITY_HUB);
     message.put("tenant", realmName);
     message.put("action", action);
-    message.put("timestamp", Instant.now().truncatedTo(ChronoUnit.MILLIS).toString());
+    message.put("timestamp", formatTimestamp(Instant.now())); // yyyy-MM-ddTHH:mm:ss.fffZ
     message.put("contentVersion", CONTENT_VERSION);
     return message;
 }
 
 // Routing key is derived only from envelope fields, never from a literal
-// at a call site and never from the target exchange.
+// at a call site and never from the target exchange. Throws if a segment
+// is empty or contains a dot.
 public static String routingKey(Map<String, Object> envelope) {
-    return envelope.get("source") + "." + envelope.get("tenant") + "." + envelope.get("action");
+    return segment(envelope, "source") + "." + segment(envelope, "tenant") + "." + segment(envelope, "action");
 }
 ```
 

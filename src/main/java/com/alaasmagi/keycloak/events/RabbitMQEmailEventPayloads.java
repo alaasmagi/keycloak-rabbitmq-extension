@@ -1,5 +1,6 @@
 package com.alaasmagi.keycloak.events;
 
+import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 
 import java.time.Duration;
@@ -23,43 +24,37 @@ public final class RabbitMQEmailEventPayloads {
     }
 
     /**
-     * Builds the "content" object for a user-facing email message, e.g.:
+     * Builds the "content" object for a user-facing email command, e.g.:
      * <pre>
      * {
      *   "userId": "...",
      *   "email": "user@example.com",
      *   "fullName": "Firstname Lastname",
+     *   "locale": "et-EE",
+     *   "timeZone": "Europe/Tallinn",
      *   "actionLink": "https://.../action-token?key=...",   // or "otpCode": "482913"
-     *   "expiresAt": "2026-07-02T20:50:00Z",
-     *   "validForMinutes": 10,
-     *   "locale": "et"
+     *   "expiresAt": "2026-07-02T20:50:00.000Z",
+     *   "validForMinutes": 10
      * }
      * </pre>
      * The {@code eventParameterName}/{@code eventParameterValue} pair carries the
      * action-specific field ("actionLink" for verify/password-reset, "otpCode"
      * for 2FA). {@code validForMinutes} is derived from the realm's configured
-     * action-token/OTP lifespan, never hard-coded.
+     * action-token/OTP lifespan, never hard-coded. "fullName", "locale" and
+     * "timeZone" are always filled (see {@link RabbitMQUserContent}), as the
+     * consumer's {@code BaseNotificationContent.Validate()} requires them.
      */
-    public static Map<String, Object> build(UserModel user, String eventParameterName, Object eventParameterValue,
-                                            Instant expiresAt, int validityInSecs) {
+    public static Map<String, Object> build(RealmModel realm, UserModel user, String eventParameterName,
+                                            Object eventParameterValue, Instant expiresAt, int validityInSecs) {
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("userId", user.getId());
         content.put("email", user.getEmail());
-
-        String fullName = fullName(user);
-        if (fullName != null) {
-            content.put("fullName", fullName);
-        }
-
+        content.put("fullName", RabbitMQUserContent.fullName(user));
+        content.put("locale", RabbitMQUserContent.locale(realm, user));
+        content.put("timeZone", RabbitMQUserContent.timeZone(user));
         content.put(eventParameterName, eventParameterValue);
-        content.put("expiresAt", expiresAt.toString());
+        content.put("expiresAt", RabbitMQEventEnvelope.formatTimestamp(expiresAt));
         content.put("validForMinutes", validityInSecs / 60);
-
-        String locale = user.getFirstAttribute("locale");
-        if (locale != null && !locale.isBlank()) {
-            content.put("locale", locale);
-        }
-
         return content;
     }
 
@@ -68,16 +63,5 @@ public final class RabbitMQEmailEventPayloads {
         Map<String, Object> message = RabbitMQEventEnvelope.build(action, realmName);
         message.put("content", content);
         return message;
-    }
-
-    /**
-     * Joins the user's first and last name into a single "fullName" string,
-     * returning null when neither is set (so the field is omitted entirely).
-     */
-    private static String fullName(UserModel user) {
-        String first = user.getFirstName();
-        String last = user.getLastName();
-        String full = ((first == null ? "" : first) + " " + (last == null ? "" : last)).trim();
-        return full.isEmpty() ? null : full;
     }
 }

@@ -126,6 +126,7 @@ public class RabbitMQPasswordResetAuthenticator implements Authenticator {
                                             int validityInSecs) {
         try {
             Map<String, Object> content = RabbitMQEmailEventPayloads.build(
+                    realm,
                     user,
                     "actionLink",
                     resetLink,

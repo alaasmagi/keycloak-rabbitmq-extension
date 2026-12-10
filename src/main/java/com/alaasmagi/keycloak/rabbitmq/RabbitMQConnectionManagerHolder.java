@@ -36,7 +36,7 @@ public final class RabbitMQConnectionManagerHolder {
             String username = EnvConfig.get("RABBITMQ_USERNAME", "guest");
             String password = EnvConfig.get("RABBITMQ_PASSWORD", "guest");
             String vhost = EnvConfig.get("RABBITMQ_VHOST", "/");
-            String identityExchange = EnvConfig.get("RABBITMQ_IDENTITY_EXCHANGE", "identity.events");
+            String identityExchange = EnvConfig.get("RABBITMQ_IDENTITY_EXCHANGE", "identity-hub.events");
             String emailExchange = EnvConfig.get("RABBITMQ_EMAIL_EXCHANGE", "notification-hub.commands");
             int confirmTimeoutMs = EnvConfig.getInt("RABBITMQ_PUBLISH_CONFIRM_TIMEOUT_MS", 5000);
 

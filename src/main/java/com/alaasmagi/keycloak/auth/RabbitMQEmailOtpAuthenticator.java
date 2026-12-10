@@ -157,6 +157,7 @@ public class RabbitMQEmailOtpAuthenticator implements Authenticator {
         try {
             Instant expiresAt = Instant.ofEpochSecond(expiresAtEpochSeconds);
             Map<String, Object> content = RabbitMQEmailEventPayloads.build(
+                    realm,
                     user,
                     "otpCode",
                     code,

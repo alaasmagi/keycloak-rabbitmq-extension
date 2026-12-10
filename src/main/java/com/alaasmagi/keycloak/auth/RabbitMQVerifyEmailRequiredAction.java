@@ -167,6 +167,7 @@ public class RabbitMQVerifyEmailRequiredAction implements RequiredActionProvider
                                           int validityInSecs) {
         try {
             Map<String, Object> content = RabbitMQEmailEventPayloads.build(
+                    realm,
                     user,
                     "actionLink",
                     verifyLink,

@@ -49,15 +49,17 @@ import java.util.Map;
  * creation time. The "source" field is always the literal "identity-hub".
  *
  * NOTE on "timestamp":
- * All messages published by this project use an ISO-8601 UTC string (e.g.
- * "2026-07-02T20:45:00Z") for "timestamp", not epoch milliseconds - this
+ * All messages published by this project use an ISO-8601 UTC string with
+ * millisecond precision (e.g. "2026-07-02T20:45:00.000Z") for "timestamp",
+ * not epoch milliseconds - this
  * deserializes directly into a .NET DateTime/DateTimeOffset without a custom
  * JSON converter.
  *
  * NOTE on user "content":
  * User messages carry a compact content object - userId, email, username,
- * fullName and locale - resolved by looking the user up in the session. The
- * only exception is user.deleted, whose content is just the userId, since
+ * fullName, locale and timeZone - resolved by looking the user up in the
+ * session. locale and timeZone are always filled (see RabbitMQUserContent).
+ * The only exception is user-deleted, whose content is just the userId, since
  * Keycloak no longer has a record for a user that has already been removed.
  *
  * NOTE on user.enabled / user.disabled:
@@ -109,6 +111,13 @@ public class RabbitMQEventListenerProvider implements EventListenerProvider {
             case DELETE_ACCOUNT:
                 // User deleted THEIR OWN account via the Account Console
                 publishUserEvent(DefaultEventTypes.USER_DELETED, event.getRealmId(), event.getUserId());
+                break;
+
+            case UPDATE_PROFILE:
+            case UPDATE_EMAIL:
+                // User changed THEIR OWN profile (Account Console or the
+                // update-profile/update-email required actions)
+                publishUserEvent(DefaultEventTypes.USER_UPDATED, event.getRealmId(), event.getUserId());
                 break;
 
             // SEND_VERIFY_EMAIL is intentionally NOT handled here. Once the
@@ -165,23 +174,24 @@ public class RabbitMQEventListenerProvider implements EventListenerProvider {
 
     /**
      * Publishes a user lifecycle event. The content is a compact object with
-     * userId, email, username, fullName and locale, resolved by looking the
-     * user up in the session. For user.deleted the user no longer exists, so
-     * the content is just the userId.
+     * userId, email, username, fullName, locale and timeZone, resolved by
+     * looking the user up in the session. For user-deleted the content is
+     * just the userId, per the event contract.
      */
     private void publishUserEvent(String action, String realmId, String userId) {
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("userId", userId);
 
-        if (userId != null && realmId != null) {
+        if (!DefaultEventTypes.USER_DELETED.equals(action) && userId != null && realmId != null) {
+            RealmModel realm = null;
+            UserModel user = null;
             try {
-                RealmModel realm = session.realms().getRealm(realmId);
-                UserModel user = realm == null ? null : session.users().getUserById(realm, userId);
+                realm = session.realms().getRealm(realmId);
+                user = realm == null ? null : session.users().getUserById(realm, userId);
                 if (user != null) {
                     putIfPresent(content, "email", user.getEmail());
                     putIfPresent(content, "username", user.getUsername());
-                    putIfPresent(content, "fullName", fullName(user));
-                    putIfPresent(content, "locale", user.getFirstAttribute("locale"));
+                    putIfPresent(content, "fullName", RabbitMQUserContent.fullName(user));
                 }
             } catch (Exception e) {
                 LOG.errorf(e, "Failed to resolve user %s for action '%s'", userId, action);
@@ -189,6 +199,9 @@ public class RabbitMQEventListenerProvider implements EventListenerProvider {
                         "realmName", resolveRealmName(realmId)
                 ));
             }
+            // Always filled, falling back to the realm / platform defaults.
+            content.put("locale", RabbitMQUserContent.locale(realm, user));
+            content.put("timeZone", RabbitMQUserContent.timeZone(user));
         }
 
         publish(action, realmId, content);
@@ -260,17 +273,6 @@ public class RabbitMQEventListenerProvider implements EventListenerProvider {
             GlitchTipReporter.captureException(e, "event-listener.resolve-realm", null);
             return realmId;
         }
-    }
-
-    /**
-     * Joins the user's first and last name into a single "fullName" string,
-     * returning null when neither is set (so the field is omitted entirely).
-     */
-    private static String fullName(UserModel user) {
-        String first = user.getFirstName();
-        String last = user.getLastName();
-        String full = ((first == null ? "" : first) + " " + (last == null ? "" : last)).trim();
-        return full.isEmpty() ? null : full;
     }
 
     private static void putIfPresent(Map<String, Object> content, String key, String value) {

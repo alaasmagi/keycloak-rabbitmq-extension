@@ -1,7 +1,8 @@
 package com.alaasmagi.keycloak.events;
 
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -35,6 +36,14 @@ public final class RabbitMQEventEnvelope {
      */
     public static final String CONTENT_VERSION = "1.0";
 
+    /**
+     * Contract timestamp format: UTC, always exactly three fractional digits,
+     * "Z" suffix. {@link Instant#toString()} is not used because it drops the
+     * fraction entirely when the milliseconds are zero.
+     */
+    private static final DateTimeFormatter TIMESTAMP_FORMAT =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+
     private RabbitMQEventEnvelope() {
     }
 
@@ -55,7 +64,7 @@ public final class RabbitMQEventEnvelope {
         message.put("source", DefaultEventTypes.SOURCE_IDENTITY_HUB);
         message.put("tenant", realmName);
         message.put("action", action);
-        message.put("timestamp", Instant.now().truncatedTo(ChronoUnit.MILLIS).toString());
+        message.put("timestamp", formatTimestamp(Instant.now()));
         message.put("contentVersion", CONTENT_VERSION);
         return message;
     }
@@ -66,8 +75,29 @@ public final class RabbitMQEventEnvelope {
      * {@code identity-hub.my-realm.user-2fa-otp}. This is the single place a
      * routing key is assembled - it is never built from a literal at a call
      * site, nor derived from the target exchange.
+     *
+     * @throws IllegalArgumentException if any segment is null, blank or
+     *         contains a dot - a dot would shift the later segments and
+     *         silently break consumer bindings, so the message is not sent.
      */
     public static String routingKey(Map<String, Object> envelope) {
-        return envelope.get("source") + "." + envelope.get("tenant") + "." + envelope.get("action");
+        return segment(envelope, "source") + "." + segment(envelope, "tenant") + "." + segment(envelope, "action");
+    }
+
+    /** Formats an instant as {@code yyyy-MM-ddTHH:mm:ss.fffZ} (UTC, millisecond precision). */
+    public static String formatTimestamp(Instant instant) {
+        return TIMESTAMP_FORMAT.format(instant);
+    }
+
+    private static String segment(Map<String, Object> envelope, String name) {
+        Object value = envelope.get(name);
+        if (!(value instanceof String segment) || segment.isBlank()) {
+            throw new IllegalArgumentException("Routing key segment '" + name + "' must not be null or empty");
+        }
+        if (segment.contains(".")) {
+            throw new IllegalArgumentException(
+                    "Routing key segment '" + name + "' must not contain a dot (was '" + segment + "')");
+        }
+        return segment;
     }
 }

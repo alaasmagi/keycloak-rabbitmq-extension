@@ -38,8 +38,8 @@ import java.util.Map;
  *   RABBITMQ_USERNAME                   (default: "guest")
  *   RABBITMQ_PASSWORD                   (default: "guest")
  *   RABBITMQ_VHOST                      (default: "/")
- *   RABBITMQ_IDENTITY_EXCHANGE          (default: "identity.events")
- *   RABBITMQ_EMAIL_EXCHANGE             (default: "email.commands")
+ *   RABBITMQ_IDENTITY_EXCHANGE          (default: "identity-hub.events")
+ *   RABBITMQ_EMAIL_EXCHANGE             (default: "notification-hub.commands")
  *   RABBITMQ_PUBLISH_CONFIRM_TIMEOUT_MS (default: 5000)
  */
 public class RabbitMQEventListenerProviderFactory implements EventListenerProviderFactory {
